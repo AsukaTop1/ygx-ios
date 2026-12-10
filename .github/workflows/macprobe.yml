@@ -1,0 +1,7 @@
+name: macprobe
+on: push
+jobs:
+  m:
+    runs-on: macos-14
+    steps:
+      - run: echo hi && xcodebuild -version && sw_vers
