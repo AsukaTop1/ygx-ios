@@ -1,0 +1,11 @@
+name: labelprobe
+on: push
+jobs:
+  m:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-latest, macos-13]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: echo "${{ matrix.os }}" && sw_vers && xcodebuild -version
