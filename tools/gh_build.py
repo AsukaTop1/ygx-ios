@@ -151,7 +151,7 @@ def push_with_api(owner, repo, token, branch, message):
         time.sleep(1.5)
 
     # 从本地 git 索引拿「模式 + 路径」，保留可执行位
-    r = git(["ls-files", "-s"])
+    r = git(["-c", "core.quotepath=false", "ls-files", "-s"])
     if r.returncode != 0:
         return False, "git ls-files 失败: " + (r.stderr or "")
     entries = []
@@ -323,7 +323,9 @@ def main():
     print("  %s/actions" % html)
     run = None
     deadline = time.time() + args.timeout
+    started = time.time()
     seen = None
+    no_match_until = started + 45
     while time.time() < deadline:
         st, data = api("GET",
                        "/repos/%s/%s/actions/runs?per_page=20" % (owner, args.repo),
@@ -333,19 +335,25 @@ def main():
             time.sleep(5)
             continue
         runs = data.get("workflow_runs") or []
+        # 严格按 head_sha 匹配：初始提交那条 push 也会建 run，
+        # 但它的 tree 里没有 workflow，或者会被新 run 顶掉，不能算数。
         cand = [x for x in runs if x.get("head_sha") == sha]
-        if not cand and runs:
-            cand = runs[:1]
         if cand:
             run = cand[0]
             key = (run["id"], run["status"], run.get("conclusion"))
             if key != seen:
                 seen = key
-                print("  run #%s  %s / %s" % (run["run_number"],
-                                              run["status"],
-                                              run.get("conclusion") or "-"))
+                print("  run #%s id=%s  %s / %s" % (run["run_number"], run["id"],
+                                                    run["status"],
+                                                    run.get("conclusion") or "-"))
             if run["status"] == "completed":
                 break
+        elif time.time() > no_match_until:
+            print("  ! 45 秒内没看到 commit %s 对应的 run，当前仓库里有:" % sha[:8])
+            for x in runs[:5]:
+                print("      #%s sha=%s %s/%s" % (x["run_number"], x["head_sha"][:8],
+                                                  x["status"], x.get("conclusion")))
+            no_match_until = time.time() + 45
         time.sleep(6)
     else:
         print("  ✗ 等超时（%d 秒）" % args.timeout)
