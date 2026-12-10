@@ -1,0 +1,306 @@
+#
+#  build-dylib.yml —— GitHub Actions 免费 macOS runner 编 libygx.dylib
+#
+#  为什么不用 theos 作为主路径:
+#    theos 要 clone 仓库 + 下载整套 iPhoneOS SDK + 跑 ldid 打包，任何一环网络抖动都会
+#    让整个构建挂掉。而我们最终交付物只有一个裸 .dylib —— 一条 clang -dynamiclib
+#    就够了。runner 自带 Xcode 和 iPhoneOS SDK，零下载、零外部依赖。
+#    theos 保留为 fallback 步骤（本地 macOS 用户仍然可以用 dylib/Makefile）。
+#
+#  关键链接参数:
+#    -Wl,-undefined,dynamic_lookup
+#        PyRun_SimpleString / PyGILState_Ensure / objc_msgSend 这些符号在宿主
+#        可执行文件里，链接期不存在，必须允许动态查找。
+#    -install_name @executable_path/libygx.dylib
+#        TrollFools 把 dylib 塞进 .app/Frameworks/ 或 .app/ 根目录，dyld 按这个
+#        相对路径找自己。
+#
+name: build-dylib
+
+on:
+  push:
+    branches: ['**']
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'frida/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 工具链自检
+        run: |
+          set -euo pipefail
+          echo "=== xcodebuild ==="
+          xcodebuild -version
+          echo
+          echo "=== clang ==="
+          xcrun --sdk iphoneos clang --version
+          echo
+          echo "=== SDK ==="
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "path  = $SDK"
+          echo "ver   = $(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "plist = $(/usr/libexec/PlistBuddy -c 'Print :Version' "$SDK/SDKSettings.plist" 2>/dev/null || echo n/a)"
+          echo
+          echo "=== python ==="
+          python3 -VV
+
+      - name: 校验载荷头
+        run: |
+          set -euo pipefail
+          if [ ! -f dylib/YGXBlob.h ]; then
+            echo "::error file=dylib/YGXBlob.h::缺少载荷头，先本地跑 python3 tools/build.py"
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import re, sys, base64, pathlib
+
+          src = pathlib.Path("dylib/YGXBlob.h").read_text(encoding="utf-8")
+
+          # 解析每个条目的声明尺寸
+          entries = re.findall(
+              r'\{\s*"([^"]+)"\s*,\s*kYGXPayload_(\w+)\s*,\s*kYGXPayload_\w+_count\s*,\s*kYGXPayload_\w+_size\s*\}',
+              src)
+          if not entries:
+              print("::error::YGXBlob.h 里解析不到任何载荷条目")
+              sys.exit(1)
+
+          # 把每个 ident 的所有 base64 分块拼起来并解码，核对字节数
+          bad = 0
+          total = 0
+          for name, ident in entries:
+              chunks = re.findall(
+                  r'static const char kYGXPayload_%s_\d+\[\]\s*=\s*"([^"]*)"' % re.escape(ident), src)
+              if not chunks:
+                  print("::error::%s 找不到分块" % name); bad += 1; continue
+              blob = base64.b64decode("".join(chunks))
+              m = re.search(r'kYGXPayload_%s_size\s*=\s*(\d+)' % re.escape(ident), src)
+              want = int(m.group(1)) if m else -1
+              ok = (len(blob) == want)
+              total += len(blob)
+              print("  %-40s %8d B  %s" % (name, len(blob), "OK" if ok else "SIZE MISMATCH want=%d" % want))
+              if not ok:
+                  bad += 1
+
+          print("\n合计 %d 个载荷 / %d 字节" % (len(entries), total))
+          if bad:
+              print("::error::%d 个载荷校验失败" % bad)
+              sys.exit(1)
+          if total < 400000:
+              print("::error::载荷总量只有 %d 字节，明显不是完整载荷" % total)
+              sys.exit(1)
+          print("::notice::载荷完整性校验通过")
+          PY
+
+      - name: 语法预检（每个 .m 单独 -fsyntax-only）
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          fail=0
+          for f in dylib/*.m; do
+            echo "--- $f"
+            if xcrun --sdk iphoneos clang -fsyntax-only \
+                 -arch arm64 \
+                 -isysroot "$SDK" \
+                 -miphoneos-version-min=15.0 \
+                 -fobjc-arc -I dylib \
+                 -Wno-deprecated-declarations -Wno-unused-function \
+                 -Wno-overlength-strings -Wno-unused-const-variable \
+                 "$f"; then
+              echo "    ok"
+            else
+              echo "::error file=$f::$f 语法检查失败"
+              fail=1
+            fi
+          done
+          exit $fail
+
+      - name: Build (clang 直编)
+        id: clang
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+
+          xcrun --sdk iphoneos clang -dynamiclib \
+            -arch arm64 -arch arm64e \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc -O2 -g0 \
+            -I dylib \
+            -Wno-deprecated-declarations -Wno-unused-function \
+            -Wno-overlength-strings -Wno-unused-const-variable \
+            -Wl,-undefined,dynamic_lookup \
+            -Wl,-install_name,@executable_path/libygx.dylib \
+            -framework Foundation \
+            -framework UIKit \
+            -framework CoreGraphics \
+            -framework QuartzCore \
+            dylib/YGXMain.m \
+            dylib/YGXPlatform.m \
+            dylib/YGXMachO.m \
+            dylib/YGXPython.m \
+            dylib/YGXConfig.m \
+            dylib/YGXOverlay.m \
+            -o dist/libygx.dylib 2>&1 | tee /tmp/clang.log
+
+          test -f dist/libygx.dylib
+
+      - name: Build (theos fallback)
+        if: steps.clang.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          export THEOS="$RUNNER_TEMP/theos"
+
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/sdks"
+
+          # theos/sdks 的主分支名可能是 master 也可能是 main，两个都试
+          OK=0
+          for BR in master main; do
+            if curl -fsSL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/sdks.tar.gz" \
+                 "https://github.com/theos/sdks/archive/refs/heads/$BR.tar.gz"; then
+              echo "sdks 分支: $BR"
+              OK=1
+              break
+            fi
+          done
+          if [ "$OK" = "1" ]; then
+            tar -xzf "$RUNNER_TEMP/sdks.tar.gz" -C "$RUNNER_TEMP"
+            cp -R "$RUNNER_TEMP"/sdks-*/iPhoneOS*.sdk "$THEOS/sdks/" 2>/dev/null || true
+          fi
+
+          # 兜底：直接把 Xcode 的 SDK 软链进 theos，theos 只认路径不认来源
+          if ! ls "$THEOS"/sdks/iPhoneOS*.sdk >/dev/null 2>&1; then
+            XSDK=$(xcrun --sdk iphoneos --show-sdk-path)
+            XVER=$(xcrun --sdk iphoneos --show-sdk-version)
+            ln -sfn "$XSDK" "$THEOS/sdks/iPhoneOS${XVER}.sdk"
+            echo "SDK 软链: iPhoneOS${XVER}.sdk -> $XSDK"
+          fi
+          ls "$THEOS/sdks"
+
+          VER=$(basename "$(ls -d "$THEOS"/sdks/iPhoneOS*.sdk | sort -V | tail -1)" .sdk | sed 's/iPhoneOS//')
+          echo "使用 SDK $VER"
+
+          mkdir -p dist
+          cd dylib
+          make clean || true
+          make TARGET="iphone:clang:${VER}:15.0" ARCHS="arm64 arm64e" -j4 2>&1 | tee /tmp/theos.log | tail -100
+          cp -f .theos/obj/libygx.dylib ../dist/libygx.dylib
+
+      - name: 产物校验
+        run: |
+          set -euo pipefail
+          D=dist/libygx.dylib
+          test -f "$D" || { echo "::error::没有产出 dylib"; exit 1; }
+
+          echo "=== lipo -info ==="
+          lipo -info "$D"
+
+          echo
+          echo "=== file ==="
+          file "$D"
+
+          echo
+          echo "=== otool -L ==="
+          otool -L "$D"
+
+          echo
+          echo "=== 架构断言 ==="
+          ARCHS=$(lipo -archs "$D")
+          echo "archs = $ARCHS"
+          case "$ARCHS" in
+            *arm64e*) echo "arm64e 存在" ;;
+            *) echo "::error::缺少 arm64e 切片，A12Z 上会跑不起来"; exit 1 ;;
+          esac
+          case "$ARCHS" in
+            *arm64*) echo "arm64 存在" ;;
+            *) echo "::error::缺少 arm64 切片"; exit 1 ;;
+          esac
+
+          echo
+          echo "=== 尺寸断言 ==="
+          SZ=$(stat -f%z "$D")
+          echo "size = $SZ"
+          if [ "$SZ" -lt 600000 ]; then
+            echo "::error::dylib 只有 $SZ 字节，载荷八成没编进去"
+            exit 1
+          fi
+
+          echo
+          echo "=== 关键符号 ==="
+          nm -g "$D" | grep -E '_YGX|PyRun_SimpleString|PyGILState' | head -20 || true
+
+          echo
+          echo "=== 载荷字符串抽样 ==="
+          strings -a "$D" | grep -c 'IyAtKi0gY29kaW5n' || echo "0 (base64 头未命中，仅提示)"
+
+      - name: 失败时倾倒日志
+        if: failure()
+        run: |
+          for f in /tmp/clang.log /tmp/theos.log; do
+            if [ -f "$f" ]; then
+              echo "==================== $f (tail 120) ===================="
+              tail -120 "$f"
+              echo
+            fi
+          done
+
+      - name: 打包（dylib + 说明）
+        if: success()
+        run: |
+          set -euo pipefail
+          # 注意: YAML 块里不能放列 0 的 heredoc 终止符，用 { } 分组重定向代替
+          {
+            echo "libygx.dylib —— 第五人格 iOS 侧注入壳"
+            echo "====================================="
+            echo "目标设备: iPad Pro 2020 (A12Z / arm64e), iOS 15.1, TrollStore"
+            echo
+            echo "路线 A（TrollFools，推荐，无需越狱）"
+            echo "  1. 把 libygx.dylib 传到 iPad（隔空投送 / iCloud / Filza 任意方式）"
+            echo "  2. 打开 TrollFools -> 选择第五人格 -> 注入 dylib -> 选中 libygx.dylib"
+            echo "  3. 启动游戏，屏幕右上角出现 YGX 悬浮球即注入成功"
+            echo
+            echo "路线 B（越狱 + Filza）"
+            echo "  1. Filza 进入 /var/containers/Bundle/Application/<第五人格>/IdentityV.app/"
+            echo "  2. 把 libygx.dylib 拷进去"
+            echo "  3. 用 TrollStore 自带的 ldid 给它签名: ldid -S libygx.dylib"
+            echo "  4. 用 TrollStore 的「注入 dylib」功能，或给主二进制加 LC_LOAD_DYLIB"
+            echo "  5. 启动游戏"
+            echo
+            echo "首次启动会在沙盒里建 payload 目录并解包内置脚本。"
+            echo "状态文件: <沙盒>/Documents/ygx/payload_status.json"
+          } > dist/INSTALL-zh.txt
+
+          cd dist
+          zip -9 -r ../libygx-ios.zip libygx.dylib INSTALL-zh.txt >/dev/null
+          cd ..
+          ls -la dist libygx-ios.zip
+
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: libygx-dylib
+          path: |
+            dist/libygx.dylib
+            dist/INSTALL-zh.txt
+            libygx-ios.zip
+          if-no-files-found: error
+          retention-days: 30

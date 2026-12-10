@@ -1,0 +1,9 @@
+Package: com.ygx.ios.inject
+Name: YGX iOS Inject
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: 第五人格 iOS 侧注入壳（本地显示层 + 自动化）
+Maintainer: local
+Author: local
+Section: Tweaks
+Depends: firmware (>= 15.0)

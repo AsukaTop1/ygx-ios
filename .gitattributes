@@ -1,0 +1,12 @@
+# 全部按 LF 存储：这些文件最终要在 macOS runner 和 iOS 侧使用，
+# CRLF 会让 shebang 脚本直接报 "bad interpreter"。
+* text=auto eol=lf
+
+*.png  binary
+*.jpg  binary
+*.zip  binary
+*.dylib binary
+*.ipa  binary
+
+# 生成的载荷头：单行超长，不做 diff 统计
+dylib/YGXBlob.h -diff linguist-generated=true

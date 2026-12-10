@@ -1,0 +1,25 @@
+# 构建产物（可由 tools/build.py 重新生成）
+build/*
+!build/.gitkeep
+
+# Python
+*.pyc
+__pycache__/
+*.pyo
+
+# theos
+.theos/
+dylib/.theos/
+*.dylib
+packages/
+dist/
+
+# 系统
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 临时
+*.log
+*.tmp
+_scratch/
