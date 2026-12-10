@@ -138,8 +138,11 @@ def push_with_api(owner, repo, token, branch, message):
 
     # 0) 空仓库（零提交）上 POST /git/blobs 会 409 "Git Repository is empty"，
     #    必须先用 contents API 造出一个初始提交，之后 blob 接口才可用。
-    st, info = api("GET", "/repos/%s/%s" % (owner, repo), token)
-    if st == 200 and info.get("size", 0) == 0:
+    #    判断依据用「分支是否存在」，不用 repo.size（GitHub 对 size 是延迟统计的，
+    #    刚推完还是 0，会导致每次都多造一个 init commit）。
+    st_ref, _ = api("GET", "/repos/%s/%s/git/ref/heads/%s" % (owner, repo, branch),
+                    token)
+    if st_ref != 200:
         print("  空仓库，先造初始提交 ...")
         st2, r2 = api("PUT", "/repos/%s/%s/contents/.ygx-init" % (owner, repo),
                       token, {"message": "init",
